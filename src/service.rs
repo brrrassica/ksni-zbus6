@@ -127,14 +127,16 @@ pub(crate) async fn run<T: Tray>(
             select! {
                 Some(event) = name_changed_signal.next() => {
                     let args = event.args().expect("dbus daemon should follow the specification");
-                    let service = state.lock().await;
                     match args.new_owner.as_ref() {
                         Some(_new_owner) => {
                             if args.old_owner.is_none() {
                                 // only call the watcher_online after the watcher really offline
-                                service.tray.watcher_online();
+                                state.lock().await.tray.watcher_online();
                             }
-
+                            // Don't hold the state lock across the D-Bus
+                            // registration round trip: a slow or hung
+                            // watcher would otherwise stall all other
+                            // state users.
                             if let Err(e) = snw_object.register_status_notifier_item(&name).await {
                                 let fdo_err: zbus::fdo::Error = e.into();
                                 let reason = if let zbus::fdo::Error::ZBus(e) = fdo_err {
@@ -142,7 +144,7 @@ pub(crate) async fn run<T: Tray>(
                                 } else {
                                     OfflineReason::Error(Error::Watcher(fdo_err))
                                 };
-                                if !service.tray.watcher_offline(reason) {
+                                if !state.lock().await.tray.watcher_offline(reason) {
                                     let _ = conn.close().await;
                                     break;
                                 }
@@ -151,7 +153,7 @@ pub(crate) async fn run<T: Tray>(
                             // real watcher implementations always return true for it (see comment above).
                         }
                         None => {
-                            if !service.tray.watcher_offline(OfflineReason::No) {
+                            if !state.lock().await.tray.watcher_offline(OfflineReason::No) {
                                 let _ = conn.close().await;
                                 break;
                             }
@@ -259,7 +261,8 @@ impl<T: Tray> State<T> {
             // `NewIconThemePath` is a non-standard Ayatana extension to the KDE
             // StatusNotifierItem spec. Emit it on a best-effort for hosts that
             // support it. `PropertiesChanged` covers the rest.
-            StatusNotifierItem::<T>::new_icon_theme_path(&sni_emitter, &icon_theme_path).await?;
+            let _ =
+                StatusNotifierItem::<T>::new_icon_theme_path(&sni_emitter, &icon_theme_path).await;
             sni_changed.insert("IconThemePath", icon_theme_path.clone().into());
             menu_changed.insert("IconThemePath", vec![icon_theme_path].into());
         }
@@ -302,7 +305,8 @@ impl<T: Tray> State<T> {
                 // path, which is enough for us.
                 // https://github.com/canonical/snapd/blob/0cc7bc56cf8ad82387c98fad5c2b6bd1d063d8ea/interfaces/builtin/unity7.go#L507-L512
                 // https://github.com/canonical/snapd/commit/0cc7bc56cf8ad82387c98fad5c2b6bd1d063d8ea
-                StatusNotifierItem::<T>::x_ayatana_new_label(&sni_emitter, &label, &guide).await?;
+                let _ = StatusNotifierItem::<T>::x_ayatana_new_label(&sni_emitter, &label, &guide)
+                    .await;
                 if label_changed {
                     sni_changed.insert("XAyatanaLabel", label.into());
                 }
@@ -526,7 +530,7 @@ impl<T: Tray> State<T> {
             .enumerate()
             .map(|(i, (item, children))| {
                 (
-                    i as i32,
+                    self.index2id(i),
                     item.to_dbus_map(property_filter, !children.is_empty()),
                 )
             })
@@ -900,6 +904,26 @@ mod tests {
         let max_valid_id = (len as i32 - 1) + service_guard.item_id_offset;
         assert_eq!(service_guard.id2index(max_valid_id), Some(len - 1));
         assert_eq!(service_guard.id2index(max_valid_id + 1), None);
+    }
+
+    #[test]
+    fn test_get_all_item_ids_round_trip_through_id2index() {
+        let service = Service::new(TestTray).state;
+        let mut service_guard = blocking_lock_service(&service);
+
+        let initial_len = service_guard.flattened_menu.len();
+        service_guard.item_id_offset = initial_len as i32;
+
+        // Regression: `get_all_item` (used by `GetGroupProperties` when
+        // `ids` is empty) must return D-Bus menu ids, not raw vector
+        // indices, so that the ids it reports round-trip through
+        // `id2index` even after `item_id_offset` has advanced.
+        let items = service_guard.get_all_item(&[]);
+        assert_eq!(items.len(), initial_len);
+        for (index, (id, _)) in items.iter().enumerate() {
+            assert_eq!(*id, service_guard.index2id(index));
+            assert_eq!(service_guard.id2index(*id), Some(index));
+        }
     }
 
     #[test]

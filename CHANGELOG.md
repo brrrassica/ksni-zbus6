@@ -3,6 +3,9 @@
 ## Changed
 - The `async-io` feature has been replaced by `zruntime`, which is the new default runtime used by zbus
 
+## Fixed
+- `EventGroup` now pushes the tray update to D-Bus when a click in the batch is applied, even if the last event is not a click or has an invalid id (#5)
+
 ## Added
 - `accessible_desc` on `StandardItem`, `CheckmarkItem` and `SubMenu`, so screen readers can describe an item beyond its label
 

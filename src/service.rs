@@ -416,7 +416,7 @@ impl<T: Tray> State<T> {
         Ok(layout_updated || prop_updated)
     }
 
-    async fn update(&mut self, conn: &Connection) -> zbus::Result<()> {
+    pub(crate) async fn update(&mut self, conn: &Connection) -> zbus::Result<()> {
         self.update_properties(&conn).await?;
         self.update_menu(&conn, true).await?;
         Ok(())

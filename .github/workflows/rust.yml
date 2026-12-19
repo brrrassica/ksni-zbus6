@@ -27,6 +27,11 @@ jobs:
     steps:
     - name: Install Dependencies
       run: |
+        # The self-hosted runner already ships these; only use apt when missing.
+        if pkg-config --exists dbus-1 && command -v dbus-daemon && pkg-config --exists gtk4; then
+          echo "system dependencies already present"
+          exit 0
+        fi
         sudo apt-get update
         sudo apt-get install -y libdbus-1-dev dbus-daemon libgtk-4-dev
     - name: Setup Rust

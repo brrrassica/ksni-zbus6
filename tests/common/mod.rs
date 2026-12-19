@@ -1319,6 +1319,82 @@ pub fn dbusmenu_assertions(connection: &Connection, service_name: &str, events: 
     )
     .contains("InvalidArgs"));
 
+    // A click earlier in a group must still push the tray update to D-Bus even
+    // when the last event is not a click (e.g. submenu open/close): the host
+    // only sees the applied click through the emitted signal.
+    let items_properties_updated = spawn_signal_waiter(
+        service_name,
+        MENU_PATH,
+        MENU_INTERFACE,
+        "ItemsPropertiesUpdated",
+    );
+    let not_found: Vec<i32> = proxy
+        .call(
+            "EventGroup",
+            &(vec![
+                (
+                    checkmark.id,
+                    "clicked".to_string(),
+                    OwnedVariant::from(0_u8),
+                    0_u32,
+                ),
+                (
+                    standard.id,
+                    "opened".to_string(),
+                    OwnedVariant::from(0_u8),
+                    0_u32,
+                ),
+            ],),
+        )
+        .unwrap();
+    assert_eq!(not_found, Vec::<i32>::new());
+    let (updated_props, removed_props): (
+        Vec<(i32, HashMap<String, OwnedVariant>)>,
+        Vec<(i32, Vec<String>)>,
+    ) = message_body(items_properties_updated.wait(DEFAULT_TIMEOUT));
+    assert!(removed_props.is_empty());
+    assert_eq!(
+        updated_props,
+        vec![(checkmark.id, properties! { "toggle-state" => 0_i32 })]
+    );
+
+    // Same for a click followed by an invalid id.
+    let items_properties_updated = spawn_signal_waiter(
+        service_name,
+        MENU_PATH,
+        MENU_INTERFACE,
+        "ItemsPropertiesUpdated",
+    );
+    let not_found: Vec<i32> = proxy
+        .call(
+            "EventGroup",
+            &(vec![
+                (
+                    checkmark.id,
+                    "clicked".to_string(),
+                    OwnedVariant::from(0_u8),
+                    0_u32,
+                ),
+                (
+                    999_i32,
+                    "clicked".to_string(),
+                    OwnedVariant::from(0_u8),
+                    0_u32,
+                ),
+            ],),
+        )
+        .unwrap();
+    assert_eq!(not_found, vec![999]);
+    let (updated_props, removed_props): (
+        Vec<(i32, HashMap<String, OwnedVariant>)>,
+        Vec<(i32, Vec<String>)>,
+    ) = message_body(items_properties_updated.wait(DEFAULT_TIMEOUT));
+    assert!(removed_props.is_empty());
+    assert_eq!(
+        updated_props,
+        vec![(checkmark.id, properties! { "toggle-state" => 1_i32 })]
+    );
+
     let about_to_show: bool = proxy.call("AboutToShow", &(standard.id,)).unwrap();
     assert!(!about_to_show);
     assert!(format!(

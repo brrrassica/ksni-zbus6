@@ -758,24 +758,37 @@ impl<T: Tray> DbusMenu<T> {
             return Err(zbus::fdo::Error::InvalidArgs("Empty events".into()));
         }
         let events_len = events.len();
-        let last_id = events
-            .last()
-            .expect("`events.is_empty` should been checked")
-            .0;
         let mut not_found_ids = Vec::with_capacity(events_len);
+        // The refresh only happens for `clicked` events, so it must run once
+        // after the whole batch whenever any click was applied: the last event
+        // may be a non-click event or an invalid id.
+        let mut needs_update = false;
+        let mut events_result = Ok(());
         for (id, event_id, data, timestamp) in events {
-            if !self
+            let is_clicked = event_id == "clicked";
+            match self
                 .0
-                .lock_state(event_id == "clicked", async |state| {
+                .lock_state(is_clicked, async |state| {
                     state
-                        .event(conn, id == last_id, id, &event_id, data, timestamp)
+                        .event(conn, false, id, &event_id, data, timestamp)
                         .await
                 })
-                .await?
+                .await
             {
-                not_found_ids.push(id);
+                Ok(true) => needs_update |= is_clicked,
+                Ok(false) => not_found_ids.push(id),
+                Err(err) => {
+                    events_result = Err(err);
+                    break;
+                }
             }
         }
+        if needs_update {
+            self.0
+                .lock_state(false, async |state| state.update(&conn).await)
+                .await?;
+        }
+        events_result?;
         if not_found_ids.len() == events_len {
             Err(zbus::fdo::Error::InvalidArgs(
                 "None of the id in the events can be found".into(),

@@ -1183,6 +1183,12 @@ pub fn dbusmenu_assertions(connection: &Connection, service_name: &str, events: 
         .unwrap();
     let label_value: String = label_value.try_into().unwrap();
     assert_eq!(label_value, "Open".to_string());
+    // properties at their default value are returned as-is, not omitted
+    let enabled_value: OwnedVariant = proxy
+        .call("GetProperty", &(standard.id, "enabled".to_string()))
+        .unwrap();
+    let enabled_value: bool = enabled_value.try_into().unwrap();
+    assert!(enabled_value);
     assert!(format!(
         "{:?}",
         proxy

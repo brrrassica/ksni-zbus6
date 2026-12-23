@@ -716,8 +716,10 @@ impl<T: Tray> DbusMenu<T> {
     async fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         self.0
             .lock_state(false, async |state| {
+                // Unlike GetLayout and GetGroupProperties, GetProperty returns
+                // the property value outright, including default values.
                 state
-                    .get_menu_item(id, &[name])
+                    .get_menu_item_with_defaults(id, &[name])
                     .ok_or_else(|| zbus::fdo::Error::InvalidArgs("id not found".into()))
                     .map(|map| map.into_iter().next().map(|entry| entry.1))
                     .transpose()

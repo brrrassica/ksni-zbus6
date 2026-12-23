@@ -494,7 +494,11 @@ impl<T: Tray> State<T> {
 
                 let layout = Layout {
                     id: self.index2id(index),
-                    properties: item.to_dbus_map(&property_filter, !child_idxs.is_empty()),
+                    properties: item.to_dbus_map(
+                        &property_filter,
+                        false, // GetLayout omits properties at default value
+                        !child_idxs.is_empty(),
+                    ),
                     children,
                 };
 
@@ -531,7 +535,8 @@ impl<T: Tray> State<T> {
             .map(|(i, (item, children))| {
                 (
                     self.index2id(i),
-                    item.to_dbus_map(property_filter, !children.is_empty()),
+                    // GetGroupProperties omits properties at default value
+                    item.to_dbus_map(property_filter, false, !children.is_empty()),
                 )
             })
             .collect()
@@ -542,9 +547,29 @@ impl<T: Tray> State<T> {
         id: i32,
         property_filter: &[String],
     ) -> Option<HashMap<Cow<'static, str>, OwnedVariant>> {
+        self.get_menu_item_map(id, property_filter, false)
+    }
+
+    /// Like [`Self::get_menu_item`], but properties whose value is the default
+    /// are included. This matches the DBusMenu `GetProperty` method, which
+    /// always returns the value of the property.
+    pub fn get_menu_item_with_defaults(
+        &self,
+        id: i32,
+        property_filter: &[String],
+    ) -> Option<HashMap<Cow<'static, str>, OwnedVariant>> {
+        self.get_menu_item_map(id, property_filter, true)
+    }
+
+    fn get_menu_item_map(
+        &self,
+        id: i32,
+        property_filter: &[String],
+        include_defaults: bool,
+    ) -> Option<HashMap<Cow<'static, str>, OwnedVariant>> {
         self.id2index(id).map(|index| {
             let (item, children) = &self.flattened_menu[index];
-            item.to_dbus_map(property_filter, !children.is_empty())
+            item.to_dbus_map(property_filter, include_defaults, !children.is_empty())
         })
     }
 
@@ -1886,6 +1911,40 @@ mod tests {
             .expect("item should exist");
 
         assert_eq!(properties, properties! { "label" => "item" });
+    }
+
+    #[test]
+    fn get_menu_item_with_defaults_includes_default_properties() {
+        let service = Service::new(TestTray).state;
+        let service = blocking_lock_service(&service);
+
+        let root_layout = service
+            .build_layout(0, None, vec!["label".into(), "children-display".into()])
+            .expect("root layout should exist");
+        let item = find_layout_by_label(&root_layout, "item").expect("item should exist");
+
+        let properties = service
+            .get_menu_item_with_defaults(item.id, &[])
+            .expect("item should exist");
+
+        // properties at their default value are included alongside non-defaults
+        for name in [
+            "type",
+            "label",
+            "accessible-desc",
+            "enabled",
+            "visible",
+            "icon-name",
+            "icon-data",
+            "shortcut",
+            "toggle-type",
+            "toggle-state",
+            "disposition",
+        ] {
+            assert!(properties.contains_key(name), "missing property {name}");
+        }
+        let enabled: bool = properties.get("enabled").unwrap().try_into().unwrap();
+        assert!(enabled);
     }
 
     #[cfg_attr(feature = "tokio", tokio::test)]

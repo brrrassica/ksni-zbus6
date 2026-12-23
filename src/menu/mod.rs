@@ -626,27 +626,45 @@ pub(crate) struct RawMenuItem<T> {
 }
 
 macro_rules! if_not_default_then_insert {
-    ($map: ident, $item: ident, $default: ident, $filter: ident, $property: ident) => {
-        if_not_default_then_insert!($map, $item, $default, $filter, $property, (|r| r));
-    };
-    ($map: ident, $item: ident, $default: ident, $filter: ident, $property: ident, $property_name: literal) => {{
+    ($map: ident, $item: ident, $default: ident, $filter: ident, $include_defaults: ident, $property: ident) => {
         if_not_default_then_insert!(
             $map,
             $item,
             $default,
             $filter,
+            $include_defaults,
+            $property,
+            (|r| r)
+        );
+    };
+    ($map: ident, $item: ident, $default: ident, $filter: ident, $include_defaults: ident, $property: ident, $property_name: literal) => {{
+        if_not_default_then_insert!(
+            $map,
+            $item,
+            $default,
+            $filter,
+            $include_defaults,
             $property,
             $property_name,
             (|r| r)
         );
     }};
-    ($map: ident, $item: ident, $default: ident, $filter: ident, $property: ident, $to_refarg: tt) => {{
+    ($map: ident, $item: ident, $default: ident, $filter: ident, $include_defaults: ident, $property: ident, $to_refarg: tt) => {{
         let name = stringify!($property);
-        if_not_default_then_insert!($map, $item, $default, $filter, $property, name, $to_refarg);
+        if_not_default_then_insert!(
+            $map,
+            $item,
+            $default,
+            $filter,
+            $include_defaults,
+            $property,
+            name,
+            $to_refarg
+        );
     }};
-    ($map: ident, $item: ident, $default: ident, $filter: ident, $property: ident, $property_name: tt, $to_refarg: tt) => {
+    ($map: ident, $item: ident, $default: ident, $filter: ident, $include_defaults: ident, $property: ident, $property_name: tt, $to_refarg: tt) => {
         if ($filter.is_empty() || $filter.iter().any(|s| s == $property_name))
-            && $item.$property != $default.$property
+            && ($include_defaults || $item.$property != $default.$property)
         {
             $map.insert(
                 $property_name.into(),
@@ -666,6 +684,7 @@ impl<T> RawMenuItem<T> {
     pub(crate) fn to_dbus_map(
         &self,
         property_filter: &[String],
+        include_defaults: bool,
         has_children: bool,
     ) -> HashMap<Cow<'static, str>, OwnedVariant> {
         let mut properties: HashMap<Cow<'static, str>, OwnedVariant> = HashMap::with_capacity(12);
@@ -680,12 +699,21 @@ impl<T> RawMenuItem<T> {
         }
 
         let default: RawMenuItem<T> = RawMenuItem::default();
-        if_not_default_then_insert!(properties, self, default, property_filter, r#type, "type");
         if_not_default_then_insert!(
             properties,
             self,
             default,
             property_filter,
+            include_defaults,
+            r#type,
+            "type"
+        );
+        if_not_default_then_insert!(
+            properties,
+            self,
+            default,
+            property_filter,
+            include_defaults,
             label,
             (|r: String| -> Str { r.into() })
         );
@@ -694,17 +722,33 @@ impl<T> RawMenuItem<T> {
             self,
             default,
             property_filter,
+            include_defaults,
             accessible_desc,
             "accessible-desc",
             (|r: String| -> Str { r.into() })
         );
-        if_not_default_then_insert!(properties, self, default, property_filter, enabled);
-        if_not_default_then_insert!(properties, self, default, property_filter, visible);
         if_not_default_then_insert!(
             properties,
             self,
             default,
             property_filter,
+            include_defaults,
+            enabled
+        );
+        if_not_default_then_insert!(
+            properties,
+            self,
+            default,
+            property_filter,
+            include_defaults,
+            visible
+        );
+        if_not_default_then_insert!(
+            properties,
+            self,
+            default,
+            property_filter,
+            include_defaults,
             icon_name,
             "icon-name",
             (|r: String| -> Str { r.into() })
@@ -714,6 +758,7 @@ impl<T> RawMenuItem<T> {
             self,
             default,
             property_filter,
+            include_defaults,
             icon_data,
             "icon-data",
             (|r: Vec<u8>| -> OwnedVariant {
@@ -727,6 +772,7 @@ impl<T> RawMenuItem<T> {
             self,
             default,
             property_filter,
+            include_defaults,
             shortcut,
             (|r: Vec<Vec<String>>| -> OwnedVariant {
                 Variant::from(r)
@@ -739,6 +785,7 @@ impl<T> RawMenuItem<T> {
             self,
             default,
             property_filter,
+            include_defaults,
             toggle_type,
             "toggle-type"
         );
@@ -747,10 +794,18 @@ impl<T> RawMenuItem<T> {
             self,
             default,
             property_filter,
+            include_defaults,
             toggle_state,
             "toggle-state"
         );
-        if_not_default_then_insert!(properties, self, default, property_filter, disposition);
+        if_not_default_then_insert!(
+            properties,
+            self,
+            default,
+            property_filter,
+            include_defaults,
+            disposition
+        );
 
         properties
     }
@@ -1081,7 +1136,12 @@ pub(crate) fn menu_flatten<T: 'static>(
                             },
                             disposition: option.disposition,
                             on_clicked: Box::new(move |this: &mut T, id| {
-                                (on_selected.lock().unwrap())(this, id - offset);
+                                // A panic in the shared `select` closure poisons
+                                // the mutex; recover instead of bricking every
+                                // option in the group. Only the aborted
+                                // invocation is lost.
+                                let guard = on_selected.lock().unwrap_or_else(|e| e.into_inner());
+                                (guard)(this, id - offset);
                             }),
                             ..Default::default()
                         };
@@ -1118,12 +1178,12 @@ mod test {
         };
 
         // Empty (the default) sends nothing, so existing menus are unchanged.
-        assert_eq!(desc(&raw("").to_dbus_map(&[], false)), None);
-        let props = raw("Opens the window").to_dbus_map(&[], false);
+        assert_eq!(desc(&raw("").to_dbus_map(&[], false, false)), None);
+        let props = raw("Opens the window").to_dbus_map(&[], false, false);
         assert_eq!(desc(&props).as_deref(), Some("Opens the window"));
         // A property filter that leaves it out drops it.
         assert_eq!(
-            desc(&raw("Opens the window").to_dbus_map(&["label".into()], false)),
+            desc(&raw("Opens the window").to_dbus_map(&["label".into()], false, false)),
             None
         );
 
@@ -1142,7 +1202,7 @@ mod test {
         }
         .into();
         assert_eq!(
-            desc(&check.to_dbus_map(&[], false)).as_deref(),
+            desc(&check.to_dbus_map(&[], false, false)).as_deref(),
             Some("Current choice")
         );
         let sub: RawMenuItem<()> = SubMenu {
@@ -1150,7 +1210,10 @@ mod test {
             ..Default::default()
         }
         .into();
-        assert_eq!(desc(&sub.to_dbus_map(&[], true)).as_deref(), Some("More"));
+        assert_eq!(
+            desc(&sub.to_dbus_map(&[], false, true)).as_deref(),
+            Some("More")
+        );
     }
 
     #[test]

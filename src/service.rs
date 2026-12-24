@@ -225,8 +225,12 @@ impl<T: Tray> Service<T> {
         F: AsyncFnOnce(&mut State<T>) -> R,
     {
         if may_open_window {
-            let token = self.context.retrieve_token().await;
+            // Take the state lock before consuming the token queue: a token
+            // provided while we wait for the lock (KDE delivers it right
+            // after `Activate`) must be consumed by this event, not queued
+            // for the next one.
             let mut state = self.state.lock().await;
+            let token = self.context.retrieve_token().await;
             self.context.enter(token, &mut state, f).await
         } else {
             let mut state = self.state.lock().await;

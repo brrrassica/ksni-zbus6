@@ -95,6 +95,7 @@ impl Context {
         f: F,
     ) -> R {
         debug_assert!(self.current_event_token.load().is_none());
+        let event_is_waiting = matches!(init_token, TokenState::Waiting(_));
         self.current_event_token.store(Some(Arc::new(init_token)));
         struct TokenGuard<'a>(&'a Context);
         impl<'a> Drop for TokenGuard<'a> {
@@ -103,6 +104,34 @@ impl Context {
             }
         }
         let _defer = TokenGuard(self);
+        if event_is_waiting {
+            // A token may have been queued while this event had already
+            // consumed the token queue but not published its slot yet, so the
+            // provider saw no current event. It belongs to this event, not
+            // the next one, so re-check the queue once before running it.
+            while let Some((timestamp, token)) = self.pending_tokens.pop() {
+                if timestamp.elapsed() > TOKEN_MAX_AGE {
+                    // expired, same discard rule as `retrieve_token`
+                    continue;
+                }
+                let current = self.current_event_token.load();
+                if let Some(TokenState::Waiting(_)) = current.as_deref() {
+                    if &*self.current_event_token.compare_and_swap(
+                        &current,
+                        Some(Arc::new(TokenState::Ready(token.clone()))),
+                    ) != &*current
+                    {
+                        // Another token was attached to this event
+                        // concurrently, queue this one for the next event.
+                        self.pending_tokens.push((timestamp, token));
+                    }
+                } else {
+                    // This event already has a token, keep this one queued.
+                    self.pending_tokens.push((timestamp, token));
+                }
+                break;
+            }
+        }
         DBUS_CONTEXT.scope(self.clone(), f(state)).await
     }
 
@@ -917,6 +946,9 @@ impl<T: Tray> DbusMenu<T> {
 ///   token arriving afterwards still belongs to it only when it arrives within
 ///   [`TOKEN_GRACE_PERIOD`] of the event start, otherwise the event gets no
 ///   token and the token is queued for the next one.
+/// - A token queued while an event had already consumed the token queue but
+///   had not published its slot yet still belongs to that event: the queue is
+///   re-checked once when the event enters.
 ///
 /// The grace period is exercised by directly manipulating the event timestamp,
 /// because a real D-Bus round trip can not reliably land on either side of a
@@ -1229,5 +1261,95 @@ mod tests {
             ctx.retrieve_token().await,
             TokenState::Ready("second".into())
         );
+    }
+
+    /// A token queued while the event had consumed the token queue but had
+    /// not published its `Waiting` slot yet (the provider saw no current
+    /// event) still belongs to the running event, not the next one.
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
+    async fn token_queued_before_event_slot_is_published_belongs_to_event() {
+        let service = service();
+        let sni = StatusNotifierItem::new(service.clone());
+        let ctx = service.context.clone();
+        let mut state = service.state.lock().await;
+
+        // The provider saw no current event, so the token was queued.
+        sni.provide_xdg_activation_token("raced".into())
+            .await
+            .unwrap();
+
+        let observed = ctx
+            .enter(
+                TokenState::Waiting(Instant::now()),
+                &mut state,
+                async |_state| crate::current_xdg_activation_token(),
+            )
+            .await;
+
+        assert_eq!(observed.as_deref(), Some("raced"));
+        // consumed by the running event, so nothing is queued for the next one
+        assert!(matches!(ctx.retrieve_token().await, TokenState::Waiting(_)));
+    }
+
+    /// A queued token must not override a token the event already obtained,
+    /// it stays queued for the next event.
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
+    async fn queued_token_does_not_override_event_token_in_enter() {
+        let service = service();
+        let ctx = service.context.clone();
+        ctx.pending_tokens.push((Instant::now(), "second".into()));
+        let mut state = service.state.lock().await;
+
+        let observed = ctx
+            .enter(
+                TokenState::Ready("first".into()),
+                &mut state,
+                async |_state| crate::current_xdg_activation_token(),
+            )
+            .await;
+
+        assert_eq!(observed.as_deref(), Some("first"));
+        assert_eq!(
+            ctx.retrieve_token().await,
+            TokenState::Ready("second".into())
+        );
+    }
+
+    /// A token delivered while the activation event waits for the contended
+    /// state lock (KDE delivers it right after `Activate`) must reach that
+    /// event instead of being queued for the next one.
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn token_delivered_while_event_waits_for_lock_reaches_event() {
+        use crate::compat::spawn;
+
+        let service = service();
+        let sni = StatusNotifierItem::new(service.clone());
+
+        // Keep the state lock so the activation event has to wait for it.
+        let held = service.state.lock().await;
+
+        let (tx, rx) = crate::compat::oneshot::channel();
+        let event_service = service.clone();
+        spawn(async move {
+            let seen = event_service
+                .lock_state(true, async |_state| crate::current_xdg_activation_token())
+                .await;
+            let _ = tx.send(seen);
+        });
+
+        // Let the event run up to the contended state lock.
+        tokio::task::yield_now().await;
+
+        sni.provide_xdg_activation_token("late".into())
+            .await
+            .unwrap();
+
+        drop(held);
+
+        let seen = rx.await.unwrap();
+        assert_eq!(seen.as_deref(), Some("late"));
     }
 }

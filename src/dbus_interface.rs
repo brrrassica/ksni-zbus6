@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use crossbeam_queue::SegQueue;
+use crossbeam_queue::ArrayQueue;
 use serde::Serialize;
 use zbus::names::InterfaceName;
 use zbus::{object_server::SignalEmitter, Connection};
@@ -61,12 +61,15 @@ impl From<TokenState> for Option<String> {
 #[derive(Clone)]
 pub struct Context {
     current_event_token: Arc<ArcSwapOption<TokenState>>,
-    pending_tokens: Arc<SegQueue<(Instant, String)>>,
+    // Bounded queue: `ProvideXdgActivationToken` is callable by any peer and
+    // tokens are only consumed by events, so an unbounded queue could grow
+    // without limit. When full, the oldest token is dropped.
+    pending_tokens: Arc<ArrayQueue<(Instant, String)>>,
 }
 
 impl Context {
     pub fn new() -> Self {
-        let token_queue = Arc::new(SegQueue::new());
+        let token_queue = Arc::new(ArrayQueue::new(32));
         Context {
             current_event_token: Arc::new(ArcSwapOption::empty()),
             pending_tokens: token_queue,
@@ -123,11 +126,11 @@ impl Context {
                     {
                         // Another token was attached to this event
                         // concurrently, queue this one for the next event.
-                        self.pending_tokens.push((timestamp, token));
+                        let _ = self.pending_tokens.force_push((timestamp, token));
                     }
                 } else {
                     // This event already has a token, keep this one queued.
-                    self.pending_tokens.push((timestamp, token));
+                    let _ = self.pending_tokens.force_push((timestamp, token));
                 }
                 break;
             }
@@ -337,7 +340,7 @@ define_members!($, common_members, {
             }
         };
         if token_is_for_next_event {
-            let _ = self.0.context.pending_tokens.push((token_timestamp, token));
+            let _ = self.0.context.pending_tokens.force_push((token_timestamp, token));
         }
         Ok(())
     }
@@ -1068,8 +1071,12 @@ mod tests {
     #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
     async fn retrieve_token_pops_fifo() {
         let ctx = Context::new();
-        ctx.pending_tokens.push((Instant::now(), "first".into()));
-        ctx.pending_tokens.push((Instant::now(), "second".into()));
+        let _ = ctx
+            .pending_tokens
+            .force_push((Instant::now(), "first".into()));
+        let _ = ctx
+            .pending_tokens
+            .force_push((Instant::now(), "second".into()));
 
         assert_eq!(
             ctx.retrieve_token().await,
@@ -1086,7 +1093,7 @@ mod tests {
     #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
     async fn retrieve_token_discards_expired_token() {
         let ctx = Context::new();
-        ctx.pending_tokens.push((
+        let _ = ctx.pending_tokens.force_push((
             Instant::now() - TOKEN_MAX_AGE - Duration::from_millis(1),
             "stale".into(),
         ));
@@ -1098,11 +1105,13 @@ mod tests {
     #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
     async fn retrieve_token_skips_expired_token_and_returns_fresh_one() {
         let ctx = Context::new();
-        ctx.pending_tokens.push((
+        let _ = ctx.pending_tokens.force_push((
             Instant::now() - TOKEN_MAX_AGE - Duration::from_millis(1),
             "stale".into(),
         ));
-        ctx.pending_tokens.push((Instant::now(), "fresh".into()));
+        let _ = ctx
+            .pending_tokens
+            .force_push((Instant::now(), "fresh".into()));
 
         assert_eq!(
             ctx.retrieve_token().await,
@@ -1299,7 +1308,9 @@ mod tests {
     async fn queued_token_does_not_override_event_token_in_enter() {
         let service = service();
         let ctx = service.context.clone();
-        ctx.pending_tokens.push((Instant::now(), "second".into()));
+        let _ = ctx
+            .pending_tokens
+            .force_push((Instant::now(), "second".into()));
         let mut state = service.state.lock().await;
 
         let observed = ctx
@@ -1351,5 +1362,27 @@ mod tests {
 
         let seen = rx.await.unwrap();
         assert_eq!(seen.as_deref(), Some("late"));
+    }
+
+    /// The token queue is bounded: a peer calling `ProvideXdgActivationToken`
+    /// in a loop without ever triggering a consuming event must not grow the
+    /// queue without limit.
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
+    async fn pending_tokens_queue_is_bounded() {
+        let service = service();
+        let sni = StatusNotifierItem::new(service.clone());
+        for i in 0..64 {
+            sni.provide_xdg_activation_token(format!("token-{i}"))
+                .await
+                .unwrap();
+        }
+
+        // Capacity is 32: only the most recent tokens survive, the oldest
+        // were dropped.
+        assert_eq!(
+            service.context.retrieve_token().await,
+            TokenState::Ready("token-32".into())
+        );
     }
 }

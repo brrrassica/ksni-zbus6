@@ -64,13 +64,30 @@ mod zrt {
     #[doc(hidden)]
     #[macro_export]
     macro_rules! select {
-        ($($patten:pat = $exp:expr => $blk:block)*) => {
+        // All input consumed: emit the accumulated `futures_util::select!`.
+        (@branches [$($branches:tt)*]) => {
+            futures_util::select! { $($branches)* }
+        };
+        // `else` (tokio::select!) maps to `complete` (futures_util::select!):
+        // both run when every branch is disabled, i.e. all sources have ended.
+        (@branches [$($branches:tt)*] else => $else_blk:block $(,)?) => {
             futures_util::select! {
-                $( v = $exp => {
+                $($branches)*
+                complete => $else_blk
+            }
+        };
+        // One `pattern = future => body` branch.
+        (@branches [$($branches:tt)*] $patten:pat = $exp:expr => $blk:block $($rest:tt)*) => {
+            $crate::select!(@branches [
+                $($branches)*
+                v = $exp => {
                     let $patten = v else { continue };
                     $blk
-                } )*
-            }
+                },
+            ] $($rest)*)
+        };
+        ($($rest:tt)*) => {
+            $crate::select!(@branches [] $($rest)*)
         };
     }
     pub use crate::select;

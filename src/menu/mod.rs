@@ -595,7 +595,7 @@ pub(crate) struct RawMenuItem<T> {
     /// Description of the item for assistive technology (`accessible-desc`).
     accessible_desc: String,
     /// Whether the item can be activated or not.
-    enabled: bool,
+    pub(crate) enabled: bool,
     /// True if the item is visible in the menu.
     visible: bool,
     /// Icon name of the item, following the freedesktop.org icon spec.

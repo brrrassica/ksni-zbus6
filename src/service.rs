@@ -174,6 +174,13 @@ pub(crate) async fn run<T: Tray>(
                         }
                     }
                 }
+                // Every source ended: the last `Handle` was dropped without
+                // `shutdown()` (closing the channel) and the name-owner-change
+                // stream is over. Without this branch, `select!` would panic
+                // with "all branches are disabled" in the spawned service task.
+                else => {
+                    break;
+                }
             }
         }
     };
@@ -577,7 +584,7 @@ impl<T: Tray> State<T> {
         })
     }
 
-    /// Return `false` if item not found
+    /// Return `false` if item not found or item is disabled
     pub async fn event(
         &mut self,
         conn: &Connection,
@@ -597,6 +604,12 @@ impl<T: Tray> State<T> {
                 ));
             }
             "clicked" => {
+                if !self.flattened_menu[index].0.enabled {
+                    // Disabled items (including disabled radio options) must
+                    // not be clickable, even when a peer sends the event
+                    // directly.
+                    return Ok(false);
+                }
                 (self.flattened_menu[index].0.on_clicked)(&mut self.tray, index);
                 if do_update {
                     self.update(&conn).await?;
@@ -2004,5 +2017,55 @@ mod tests {
             .await
             .expect("negative id should not error");
         assert!(!result, "negative id should return false");
+    }
+
+    /// Clicking a disabled menu item is rejected: the event reports the item
+    /// as not processed and the item's callback is never invoked.
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(feature = "zruntime", apply(zruntime_test))]
+    async fn event_click_on_disabled_item_is_rejected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DisabledTray {
+            clicks: Arc<AtomicUsize>,
+        }
+
+        impl Tray for DisabledTray {
+            fn id(&self) -> String {
+                "disabled-tray".into()
+            }
+
+            fn menu(&self) -> Vec<crate::MenuItem<Self>> {
+                vec![crate::menu::StandardItem {
+                    label: "disabled-item".into(),
+                    enabled: false,
+                    activate: Box::new({
+                        let clicks = self.clicks.clone();
+                        move |_this: &mut Self| {
+                            clicks.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into()]
+            }
+        }
+
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(DisabledTray {
+            clicks: clicks.clone(),
+        })
+        .state;
+        let conn = zbus::Connection::session().await.unwrap();
+        let mut service = service.lock().await;
+
+        // id=1 is the disabled item (root is id=0)
+        let clicked = service
+            .event(&conn, false, 1, "clicked", OwnedVariant::from(0_u8), 0)
+            .await
+            .expect("disabled item click should not error");
+
+        assert!(!clicked, "disabled item should not be clickable");
+        assert_eq!(clicks.load(Ordering::Relaxed), 0, "callback should not run");
     }
 }

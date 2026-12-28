@@ -631,7 +631,7 @@ async fn spawn_with_options<T: Tray>(
 }
 
 pub(crate) enum HandleRequest {
-    Update(oneshot::Sender<()>),
+    Update(oneshot::Sender<zbus::Result<()>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -646,14 +646,21 @@ impl<T> Handle<T> {
     ///
     /// Returns the result of `f`, returns `None` if the tray service
     /// has been shutdown.
+    ///
+    /// If emitting the update over D-Bus fails, the error is logged and
+    /// the update is not retried.
     pub async fn update<R, F: FnOnce(&mut T) -> R>(&self, f: F) -> Option<R> {
         if let Some(state) = self.state.upgrade() {
             // NOTE: free the lock before send any message
             let r = f(&mut state.lock().await.tray);
             let (tx, rx) = oneshot::channel();
             if self.sender.send(HandleRequest::Update(tx)).is_ok() {
-                let _ = rx.await;
-                return Some(r);
+                if let Ok(result) = rx.await {
+                    if let Err(e) = result {
+                        eprintln!("ksni: failed to update tray: {e}");
+                    }
+                    return Some(r);
+                }
             }
         }
         None
